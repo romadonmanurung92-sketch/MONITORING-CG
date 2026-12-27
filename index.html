@@ -1,0 +1,234 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Monitoring Cuci Greasing</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
+<style>
+:root{--latar:#e9eef0;--kertas:#fff;--tinta:#13262f;--biru:#0b4f6c;--kuning:#f2b705;--hijau:#1f7a4d;--merah:#b3392f}
+*{box-sizing:border-box}
+body{margin:0;background:var(--latar);color:var(--tinta);font:15px/1.5 "Segoe UI",system-ui,sans-serif}
+header{background:var(--biru);color:#fff;padding:14px 16px;border-bottom:6px solid var(--kuning)}
+h1{margin:0;font-size:20px}h2{font-size:17px;margin:20px 0 8px}
+main{max-width:960px;margin:auto;padding:12px}
+input,select,button{font:inherit;padding:9px 12px;border:1px solid #9db0b8;border-radius:6px;background:#fff;color:var(--tinta)}
+button{background:var(--biru);color:#fff;border:0;cursor:pointer}button:disabled{opacity:.5}
+.bar{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}
+.unit{background:var(--kertas);margin:6px 0;border-left:8px solid var(--merah);border-radius:4px}
+.unit.proses{border-color:var(--kuning)}.unit.selesai{border-color:var(--hijau)}
+summary{padding:10px 12px;cursor:pointer;display:flex;justify-content:space-between;gap:8px}
+.keg{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;padding:8px 12px;border-top:1px solid #dde5e8}
+.hitung{display:flex;gap:16px;flex-wrap:wrap;font-weight:600}
+dialog{width:min(560px,96vw);border:0;border-radius:8px;padding:12px}
+video,dialog img{width:100%;border-radius:6px;background:#000}
+.kotak{background:var(--kertas);padding:10px;border-radius:6px;overflow:auto}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<header><h1>Monitoring Cuci Greasing</h1><div id="siapa"></div></header>
+<main>
+<section id="login">
+  <h2>Masuk</h2>
+  <div class="bar"><input id="pin" type="password" inputmode="numeric" placeholder="PIN"><button id="masuk">Masuk</button></div>
+</section>
+<section id="app" hidden>
+  <div class="bar">
+    <select id="fMinggu" aria-label="Minggu"></select>
+    <select id="fHari" aria-label="Hari"></select>
+    <input id="cari" placeholder="Cari unit">
+    <button id="muat">Muat ulang</button>
+    <button id="ekspor">Ekspor ke Excel</button>
+  </div>
+  <div class="hitung" id="hitung"></div>
+  <div id="daftar"></div>
+  <div id="grafik">
+    <h2>Status per hari (minggu terpilih)</h2>
+    <div class="kotak"><canvas id="g1"></canvas></div>
+    <h2>Kepatuhan CG per unit (paling jarang di atas)</h2>
+    <select id="rentang"><option value="1">1 minggu terpilih</option><option value="4">4 minggu</option><option value="8">8 minggu</option></select>
+    <div class="kotak"><div id="bungkus" style="position:relative"><canvas id="g2"></canvas></div></div>
+  </div>
+</section>
+</main>
+<dialog id="kamera">
+  <b id="judul"></b>
+  <video id="video" autoplay playsinline muted></video>
+  <img id="hasil" alt="Foto kegiatan" hidden>
+  <div class="bar"><button id="jepret">Ambil foto</button><button id="ulang" hidden>Foto ulang</button><button id="kirim" hidden>Kirim</button><button id="tutup">Tutup</button></div>
+</dialog>
+<script>
+// GANTI dengan URL Web App dari Google Apps Script
+const API = 'TEMPEL_URL_WEB_APP_DI_SINI';
+const $ = id => document.getElementById(id);
+const NAMA_HARI = ['Minggu','Senin','Selasa','Rabu','Kamis','Jumat','Sabtu'];
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';');
+let pin, S, aktif, stream, foto, waktu, lokasi = '', c1, c2;
+
+async function api(body) {
+  const r = await fetch(API, { method: 'POST', body: JSON.stringify({ pin, ...body }) });
+  const d = await r.json();
+  if (d.error) throw new Error(d.error);
+  return d;
+}
+async function jalankan(body, tombol) {
+  if (tombol) tombol.disabled = true;
+  try { S = await api(body || {}); tampil(); return true; }
+  catch (e) { alert(e.message); return false; }
+  finally { if (tombol) tombol.disabled = false; }
+}
+$('masuk').onclick = async e => {
+  pin = $('pin').value;
+  if (!await jalankan(null, e.target)) return;
+  $('login').hidden = true; $('app').hidden = false;
+};
+$('muat').onclick = e => jalankan(null, e.target);
+['fMinggu','fHari','rentang'].forEach(i => $(i).onchange = () => tampil());
+$('cari').oninput = () => tampil();
+
+const unitHari = h => (S.jadwal[h] || '').split(' ').filter(Boolean).map(x => x.split('.'));
+function status(minggu, hari, unit) {
+  const r = S.rows.filter(x => x.minggu === minggu && x.hari === hari && x.unit === unit);
+  const ok = r.filter(x => x.status === 'OK').length;
+  return { r, ok, kelas: ok === S.kegiatan.length ? 'selesai' : r.length ? 'proses' : 'belum',
+    teks: ok === S.kegiatan.length ? 'Selesai' : r.length ? 'Belum selesai' : 'Belum dimulai' };
+}
+function isiPilihan(el, daftar, awal) {
+  const v = el.value || awal;
+  el.innerHTML = daftar.map(([nilai, label]) => <option value="${nilai}">${label}</option>).join('');
+  if (daftar.some(d => d[0] === v)) el.value = v;
+}
+
+function tampil() {
+  const pic = S.role === 'pic';
+  const hariHP = NAMA_HARI[new Date().getDay()];
+  $('siapa').textContent = ${S.nama} (${pic ? 'PIC' : 'Supir/Operator'}), ${new Date().toLocaleDateString('id-ID', { dateStyle: 'full' })};
+  const semuaMinggu = [...new Set([S.minggu, ...S.rows.map(r => r.minggu)])].sort().reverse();
+  isiPilihan($('fMinggu'), semuaMinggu.map(m => [m, 'Minggu ' + m]), S.minggu);
+  isiPilihan($('fHari'), Object.keys(S.jadwal).map(h => [h, h]), S.jadwal[hariHP] ? hariHP : 'Senin');
+  ['fMinggu','fHari','ekspor','grafik'].forEach(i => $(i).hidden = !pic);
+  const minggu = pic ? $('fMinggu').value : S.minggu;
+  const hari = pic ? $('fHari').value : S.hari;
+  const q = $('cari').value.toUpperCase();
+  const buka = [...document.querySelectorAll('details[open]')].map(d => d.dataset.u);
+  const jumlah = { Selesai: 0, 'Belum selesai': 0, 'Belum dimulai': 0 };
+
+  $('daftar').innerHTML = unitHari(hari).map(([u, dept]) => {
+    const s = status(minggu, hari, u);
+    jumlah[s.teks]++;
+    if (!u.includes(q)) return '';
+    const baris = S.kegiatan.map(k => {
+      const x = s.r.find(a => a.kegiatan === k);
+      const ket = !x ? 'Belum difoto' : x.status === 'OK' ? 'Disetujui ' + esc(x.pic) : x.status === 'TOLAK' ? 'Ditolak: ' + esc(x.catatan) : 'Menunggu cek PIC';
+      let aksi = x ? `<button data-lihat="${esc(x.key)}">Lihat foto</button> ` : '';
+      if (pic && x) aksi += <button data-ok="${esc(x.key)}">Setujui</button> <button data-tolak="${esc(x.key)}">Tolak</button>;
+      if (!pic && x?.status !== 'OK') aksi += <button data-unit="${u}" data-keg="${k}">${x ? 'Foto ulang' : 'Buka kamera'}</button>;
+      return <div class="keg"><span>${k}<br><small>${ket}</small></span><span>${aksi}</span></div>;
+    }).join('');
+    return <details class="unit ${s.kelas}" data-u="${u}" ${buka.includes(u) ? 'open' : ''}><summary><b>${u} <small>${dept.replace('_', ' ')}</small></b><span>${s.teks} (${s.ok}/${S.kegiatan.length})</span></summary>${baris}</details>;
+  }).join('') || '<p>Tidak ada jadwal CG untuk hari ini.</p>';
+  $('hitung').innerHTML = Object.entries(jumlah).map(([k, v]) => <span>${k}: ${v}</span>).join('');
+  if (pic) grafik(minggu, semuaMinggu);
+}
+
+function grafik(minggu, semuaMinggu) {
+  const hari = Object.keys(S.jadwal);
+  const seri = [['Selesai','#1f7a4d'],['Belum selesai','#f2b705'],['Belum dimulai','#b3392f']];
+  c1?.destroy(); c2?.destroy();
+  c1 = new Chart($('g1'), { type: 'bar', data: { labels: hari, datasets: seri.map(([label, warna]) => ({
+      label, backgroundColor: warna, data: hari.map(h => unitHari(h).filter(([u]) => status(minggu, h, u).teks === label).length) })) },
+    options: { scales: { x: { stacked: true }, y: { stacked: true } } } });
+  const pakai = semuaMinggu.filter(m => m <= minggu).slice(0, +$('rentang').value);
+  const unit = {};
+  hari.forEach(h => unitHari(h).forEach(([u]) => pakai.forEach(m => {
+    unit[u] ??= [0, 0];
+    unit[u][0] += status(m, h, u).ok;
+    unit[u][1] += S.kegiatan.length;
+  })));
+  const urut = Object.entries(unit).map(([u, [a, b]]) => [u, Math.round(a / b * 100)]).sort((a, b) => a[1] - b[1]);
+  $('bungkus').style.height = urut.length * 18 + 60 + 'px';
+  c2 = new Chart($('g2'), { type: 'bar', data: { labels: urut.map(x => x[0]), datasets: [{ label: '% kegiatan disetujui', data: urut.map(x => x[1]), backgroundColor: '#0b4f6c' }] },
+    options: { indexAxis: 'y', maintainAspectRatio: false, scales: { x: { min: 0, max: 100 }, y: { ticks: { autoSkip: false } } } } });
+}
+
+$('daftar').onclick = async e => {
+  const d = e.target.dataset;
+  if (d.unit) return bukaKamera(d.unit, d.keg);
+  if (d.ok) return jalankan({ aksi: 'cek', key: d.ok, status: 'OK' }, e.target);
+  if (d.tolak) {
+    const catatan = prompt('Alasan ditolak:');
+    if (catatan !== null) jalankan({ aksi: 'cek', key: d.tolak, status: 'TOLAK', catatan }, e.target);
+  }
+  if (d.lihat) {
+    try {
+      const r = await api({ aksi: 'foto', key: d.lihat });
+      $('judul').textContent = d.lihat.replaceAll('|', ', ');
+      $('hasil').src = r.foto;
+      mode('lihat'); $('kamera').showModal();
+    } catch (err) { alert(err.message); }
+  }
+};
+
+function mode(m) {
+  $('video').hidden = m !== 'live';
+  $('hasil').hidden = m === 'live';
+  $('jepret').hidden = m !== 'live';
+  $('ulang').hidden = $('kirim').hidden = m !== 'pratinjau';
+}
+async function bukaKamera(unit, kegiatan) {
+  aktif = { unit, kegiatan };
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment', width: { ideal: 1280 } }, audio: false });
+  } catch { return alert('Kamera tidak bisa dibuka. Izinkan akses kamera di browser.'); }
+  $('video').srcObject = stream;
+  $('judul').textContent = unit + ', ' + kegiatan;
+  lokasi = '';
+  navigator.geolocation?.getCurrentPosition(p => lokasi = p.coords.latitude.toFixed(5) + ', ' + p.coords.longitude.toFixed(5));
+  mode('live'); $('kamera').showModal();
+}
+$('jepret').onclick = () => {
+  const v = $('video');
+  if (!v.videoWidth) return;
+  const c = document.createElement('canvas');
+  c.width = Math.min(960, v.videoWidth);
+  c.height = Math.round(v.videoHeight * c.width / v.videoWidth);
+  const g = c.getContext('2d');
+  g.drawImage(v, 0, 0, c.width, c.height);
+  waktu = new Date();
+  const teks = [${aktif.unit} | ${aktif.kegiatan}, waktu.toLocaleString('id-ID'), 'Oleh: ' + S.nama, 'GPS: ' + (lokasi || 'tidak tersedia')];
+  const f = Math.max(14, Math.round(c.width / 34));
+  g.fillStyle = 'rgba(0,0,0,.6)';
+  g.fillRect(0, c.height - f * 5.6, c.width, f * 5.6);
+  g.fillStyle = '#fff'; g.font = 600 ${f}px sans-serif;
+  teks.forEach((t, i) => g.fillText(t, 10, c.height - f * (4.3 - i * 1.3)));
+  foto = c.toDataURL('image/jpeg', .7);
+  $('hasil').src = foto; mode('pratinjau');
+};
+$('ulang').onclick = () => mode('live');
+$('kirim').onclick = async e => {
+  if (await jalankan({ aksi: 'kirim', ...aktif, foto, lokasi, waktuHP: waktu.toISOString() }, e.target)) $('kamera').close();
+};
+$('tutup').onclick = () => $('kamera').close();
+$('kamera').onclose = () => { stream?.getTracks().forEach(t => t.stop()); stream = null; };
+
+$('ekspor').onclick = () => {
+  const m = $('fMinggu').value;
+  const rekap = [], detail = [];
+  Object.keys(S.jadwal).forEach(h => unitHari(h).forEach(([u, dept]) => {
+    const s = status(m, h, u);
+    const baris = { Minggu: m, Hari: h, Unit: u, Departemen: dept.replace('_', ' '), Status: s.teks };
+    S.kegiatan.forEach(k => baris[k] = s.r.find(x => x.kegiatan === k)?.status || '-');
+    rekap.push(baris);
+    s.r.forEach(x => detail.push({ Hari: h, Unit: u, Kegiatan: x.kegiatan, 'Waktu HP': new Date(x.waktuHP).toLocaleString('id-ID'), 'Waktu server (WITA)': x.waktuServer,
+      Operator: x.operator, Lokasi: x.lokasi, Status: x.status, PIC: x.pic, Catatan: x.catatan, Foto: 'https://drive.google.com/file/d/' + x.foto + '/view' }));
+  }));
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rekap), 'Rekap');
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(detail), 'Detail');
+  XLSX.writeFile(wb, CG_${m}.xlsx);
+};
+</script>
+</body>
+</html>
